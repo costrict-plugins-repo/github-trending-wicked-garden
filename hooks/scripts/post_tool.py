@@ -1,0 +1,1257 @@
+#!/usr/bin/env python3
+"""
+PostToolUse / PostToolUseFailure hook — wicked-garden unified post-tool dispatcher.
+
+Consolidates: crew posttool_task, delivery metrics_refresh, mem task_checkpoint,
+search mark_stale, agentic detect_framework,
+observability trace_writer.
+
+Dispatches by tool_name from hook payload:
+  TaskCreate / TaskUpdate / TodoWrite  → mismatch detection on TaskUpdate
+  Write / Edit                         → stale file marking + QE change tracking + MEMORY.md guard
+  Task                                 → subagent activity tracking
+  Read                                 → large-file-read warning + agentic framework detection
+  Bash                                 → activity tracking + claim-sentinel ref-watch
+  Grep / Glob                          → no-op (ambient tips retired; sentinel replaced them)
+  PostToolUseFailure (any tool_name)   → failure counting + auto issue detection
+
+Traces are written to a session-scoped JSONL file in $TMPDIR (local only).
+
+Always fails open — any unhandled exception returns {"continue": true}.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Add shared scripts directory to path
+_PLUGIN_ROOT = Path(os.environ.get("CLAUDE_PLUGIN_ROOT", Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(_PLUGIN_ROOT / "scripts"))
+
+# ---------------------------------------------------------------------------
+# Ops logger wrapper — fail-silent, never crashes the hook
+# ---------------------------------------------------------------------------
+
+def _log(domain, level, event, ok=True, ms=None, detail=None):
+    """Ops logger — fail-silent, never crashes the hook."""
+    try:
+        from _logger import log
+        log(domain, level, event, ok=ok, ms=ms, detail=detail)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sanitize_session_id(raw: str) -> str:
+    """Strip path separators and traversal sequences from session ID."""
+    sanitized = raw.replace("/", "_").replace("\\", "_").replace("..", "_")
+    return sanitized if sanitized else "default"
+
+
+def _get_session_id() -> str:
+    return _sanitize_session_id(os.environ.get("CLAUDE_SESSION_ID", "default"))
+
+
+def _bus_as_truth_flag_on() -> bool:
+    """Return True iff Site 3 bus-as-truth cutover flag is enabled.
+
+    Site 3 of the bus cutover (#746) gates on ``WG_BUS_AS_TRUTH_REVIEWER_REPORT``.
+    This token is in the default-ON set (shipped, PR #776), so the flag is ON
+    unless explicitly set to ``"off"`` (case/whitespace normalised).
+
+    Mirrors the ``_bus_as_truth_enabled(site)`` helper in ``scripts/_bus.py``
+    (same normalization + default-map fall-through) but lives in this hook
+    module so the hook does not need to import ``_bus`` merely to read the flag.
+
+    Resolution order (flag-fold PR #777):
+      1. Explicit ``"on"``  (case/whitespace normalised) → True.
+      2. Explicit ``"off"`` (case/whitespace normalised) → False.
+      3. Empty / any other value → default-ON (REVIEWER_REPORT is a shipped site).
+
+    Reading the env var directly anywhere else in this module is forbidden —
+    all reads go through this helper so there is one place to flip and audit.
+    """
+    raw = os.environ.get("WG_BUS_AS_TRUTH_REVIEWER_REPORT", "").strip().lower()
+    if raw == "on":
+        return True
+    if raw == "off":
+        return False
+    # REVIEWER_REPORT is a shipped site — default ON.
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Handler: Grep / Glob (discovery hint for search commands)
+# ---------------------------------------------------------------------------
+
+def _handle_grep_glob(tool_name: str, tool_input: dict) -> dict:
+    """No-op handler. The ambient discovery tips that lived here were retired —
+    repetition trained the agent to ignore the channel. Claim-time signals
+    (scripts/sentinel/) replaced them."""
+    return {"continue": True}
+
+
+# ---------------------------------------------------------------------------
+# Handler: Write / Edit
+# (stale file marking, QE change tracking)
+# ---------------------------------------------------------------------------
+
+def _handle_write_edit(tool_input: dict) -> dict:
+    """Mark file as stale for search index."""
+    file_path = tool_input.get("file_path", "")
+    if not file_path:
+        return {"continue": True}
+
+    # 1. Mark file stale for the search index
+    # (wicked-estate keeps its own stores fresh through its indexer — no
+    # per-edit re-index call from the hook.)
+    _mark_file_stale(file_path)
+
+    # 2. The QE threshold nudge was retired: it recommended test menus off a
+    #    file-count heuristic (it once suggested unit tests for a README edit).
+    #    The testing signal now fires at claim time via the sentinel's
+    #    evidence-freshness invariant (scripts/sentinel/invariants.py).
+
+    # v9.2.2: dropped the [Scenarios] staleness nudge entirely. The heuristic
+    # (any edit under skills/{domain}/ — or the since-retired commands/{domain}/ — → "scenarios in
+    # scenarios/{domain}/ may need updating") fired multiple times per
+    # session with low signal. Users rarely acted on it because most edits
+    # don't actually invalidate scenarios. /wg-test stays available on demand.
+
+    return {"continue": True}
+
+
+def _mark_file_stale(file_path: str) -> None:
+    """Accumulate stale file paths in SessionState for incremental re-index."""
+    try:
+        from _session import SessionState
+        state = SessionState.load()
+        stale = state.stale_files or []
+        if file_path not in stale:
+            stale.append(file_path)
+            state.update(stale_files=stale)
+    except Exception:
+        pass
+
+
+def _check_permission_failure(tool_response) -> str | None:
+    """Inspect subagent result text for permission failure signals.
+
+    Returns a short snippet of the matching text if a permission failure
+    pattern is detected, or None if the result looks normal.
+    """
+    if not tool_response:
+        return None
+
+    # tool_response can be a string or a dict with a "result" or "text" field
+    if isinstance(tool_response, dict):
+        text = (
+            tool_response.get("result", "")
+            or tool_response.get("text", "")
+            or tool_response.get("content", "")
+            or tool_response.get("output", "")
+        )
+        # Also check stringified dict as fallback
+        if not text:
+            text = json.dumps(tool_response)
+    elif isinstance(tool_response, str):
+        text = tool_response
+    else:
+        text = str(tool_response)
+
+    text_lower = text.lower()
+    for pattern in _PERMISSION_FAILURE_PATTERNS:
+        idx = text_lower.find(pattern)
+        if idx != -1:
+            # Extract a short snippet around the match for the system message
+            start = max(0, idx - 20)
+            end = min(len(text), idx + len(pattern) + 60)
+            snippet = text[start:end].strip()
+            # Truncate if still too long
+            if len(snippet) > 120:
+                snippet = snippet[:120] + "..."
+            return snippet
+
+    return None
+
+
+def _handle_task_dispatch(tool_input: dict, tool_response=None) -> dict:
+    """Record subagent activity in session state and detect permission failures."""
+    messages = []
+
+    try:
+        subagent_type = tool_input.get("subagent_type", "")
+        if not subagent_type:
+            return {"continue": True}
+
+        from _session import SessionState
+        state = SessionState.load()
+        dispatches = getattr(state, "subagent_dispatches", None) or []
+        dispatches.append({
+            "agent": subagent_type,
+            "ts": _now_iso(),
+        })
+        # Keep last 20 dispatches only
+        state.update(subagent_dispatches=dispatches[-20:])
+
+        # --- Permission failure detection (Issue #318) ---
+        snippet = _check_permission_failure(tool_response)
+        if snippet:
+            failures = (getattr(state, "subagent_permission_failures", None) or 0) + 1
+            state.update(subagent_permission_failures=failures)
+
+            _log(
+                "crew", "warn", "subagent.permission_failure",
+                ok=False,
+                detail={"agent": subagent_type, "snippet": snippet, "count": failures},
+            )
+
+            messages.append(
+                "[Crew] Subagent completed without work \u2014 permission issue detected. "
+                "The subagent '{}' reported: '{}'. "
+                "Consider running with broader permissions or executing the task inline.".format(
+                    subagent_type, snippet
+                )
+            )
+
+        state.save()
+    except Exception:
+        pass
+
+    result = {"continue": True}
+    if messages:
+        result["systemMessage"] = "\n".join(messages)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Handler: Read (agentic framework detection)
+# ---------------------------------------------------------------------------
+
+_FRAMEWORK_PATTERNS = {
+    "langchain": ["langchain", "langsmith"],
+    "langgraph": ["langgraph"],
+    "autogen": ["autogen", "pyautogen"],
+    "crewai": ["crewai", "crew_ai"],
+    "dspy": ["dspy"],
+    "llamaindex": ["llama_index", "llama-index"],
+    "pydantic-ai": ["pydantic_ai", "pydantic-ai"],
+    "anthropic-sdk": ["anthropic"],
+    "openai-sdk": ["openai"],
+}
+
+
+_READ_LINE_THRESHOLD = 500
+_READ_CHAR_THRESHOLD = 5000
+_CUMULATIVE_WARN_THRESHOLD = 50000
+
+
+def _handle_read(tool_input: dict, tool_response=None) -> dict:
+    """Large-file-read warning + path-based agentic framework detection.
+
+    Checks the Read tool output size and emits a systemMessage warning when
+    a single read exceeds _READ_LINE_THRESHOLD lines or _READ_CHAR_THRESHOLD
+    chars.  Tracks cumulative bytes read for escalating warnings.
+
+    Optimized (Issue #312): uses a single SessionState load/save for both
+    large-file tracking and framework detection, avoiding redundant disk I/O
+    on the highest-frequency tool.
+
+    Always returns {"continue": True} — never blocks reads.
+    """
+    file_path = (tool_input.get("file_path") or "")
+    messages = []
+
+    # --- Quick path-based framework check (no I/O needed) ---
+    file_path_lower = file_path.lower()
+    detected_frameworks = []
+    if file_path_lower:
+        for framework, patterns in _FRAMEWORK_PATTERNS.items():
+            if any(p in file_path_lower for p in patterns):
+                detected_frameworks.append(framework)
+
+    # --- Parse response text for size check ---
+    response_text = ""
+    try:
+        if isinstance(tool_response, str):
+            response_text = tool_response
+        elif isinstance(tool_response, dict):
+            response_text = tool_response.get("content", "") or tool_response.get("output", "") or ""
+        elif isinstance(tool_response, list):
+            # Some hook payloads wrap content in a list of blocks
+            parts = []
+            for block in tool_response:
+                if isinstance(block, dict):
+                    parts.append(block.get("text", "") or block.get("content", "") or "")
+                elif isinstance(block, str):
+                    parts.append(block)
+            response_text = "\n".join(parts)
+    except Exception:
+        pass
+
+    # --- Single SessionState load/save for both concerns ---
+    needs_state = bool(response_text) or bool(detected_frameworks)
+    if needs_state:
+        try:
+            from _session import SessionState
+            state = SessionState.load()
+            state_dirty = False
+
+            # Large-file-read detection
+            if response_text:
+                char_count = len(response_text)
+                line_count = response_text.count("\n") + 1
+
+                cumulative = (state.read_bytes_total or 0) + char_count
+                warn_count = state.read_large_warn_count or 0
+
+                if line_count >= _READ_LINE_THRESHOLD or char_count >= _READ_CHAR_THRESHOLD:
+                    warn_count += 1
+                    short_path = Path(file_path).name if file_path else "unknown"
+
+                    if cumulative >= _CUMULATIVE_WARN_THRESHOLD and warn_count > 2:
+                        messages.append(
+                            f"[Context] Large file read: {short_path} ({line_count} lines, "
+                            f"{char_count:,} chars). Session total: {cumulative:,} chars read inline. "
+                            f"Context window pressure is high — delegate remaining reads to "
+                            f"subagents via Task tool to preserve context."
+                        )
+                    else:
+                        messages.append(
+                            f"[Context] Large file read detected ({line_count} lines, "
+                            f"{char_count:,} chars). Consider delegating to a subagent to "
+                            f"preserve context. Use Task tool with the file path instead of "
+                            f"reading inline."
+                        )
+
+                state.read_bytes_total = cumulative
+                state.read_large_warn_count = warn_count
+                state_dirty = True
+
+            # Framework detection (merged into same state load)
+            if detected_frameworks:
+                existing = state.detected_frameworks or []
+                combined = list(set(existing + detected_frameworks))
+                if combined != existing:
+                    state.detected_frameworks = combined
+                    state_dirty = True
+
+            if state_dirty:
+                state.save()
+        except Exception:
+            pass
+
+    result = {"continue": True}
+    if messages:
+        result["systemMessage"] = "\n".join(messages)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Handler: Skill (memory compliance counter reset + pull-model tracking)
+# ---------------------------------------------------------------------------
+
+def _handle_skill(tool_input: dict) -> dict:
+    """Handle Skill PostToolUse: memory compliance reset.
+
+    Reset memory_compliance_escalations when a wicked-garden-mem skill call
+    succeeds — the canonical memory surface over wicked-estate (FOLD-1,
+    Phase 5-S7; it replaced the retired wicked-brain:memory skill).
+    """
+    skill = (tool_input.get("skill") or "").lower()
+
+    # Memory compliance reset: zero the escalation counter when the model
+    # calls the mem skill, confirming it acted on the directive.
+    # Issue #608: exact match only — substring would false-positive on
+    # sibling skills (e.g. a hypothetical wicked-garden-mem-audit).
+    if skill != "wicked-garden-mem":
+        return {"continue": True}
+    try:
+        from _session import SessionState
+        state = SessionState.load()
+        if (state.memory_compliance_escalations or 0) > 0:
+            state.update(memory_compliance_escalations=0)
+    except Exception:
+        pass
+    return {"continue": True}
+
+
+# ---------------------------------------------------------------------------
+# Handler: Bash async — consensus gate (Issue #368, Tier 2)
+# ---------------------------------------------------------------------------
+# This handler is invoked from the ASYNC PostToolUse/Bash hook entry.
+# It fires on every Bash call but fast-exits unless the command is a
+# phase_manager.py approve invocation on a high-complexity project.
+#
+# When matched, it runs the full consensus evaluation synchronously within
+# this process (which itself runs async/non-blocking to the agent).
+# The result is written to phases/{phase}/reviewer-report.md for the
+# PreToolUse Tier 1 hook to check on the NEXT phase's approve call.
+# ---------------------------------------------------------------------------
+
+_REVIEWER_REPORT_HEADER = """\
+---
+verdict: {verdict}
+evidence_items_checked: {evidence_items_checked}
+reviewer: consensus-gate
+reviewed_at: {reviewed_at}
+agreement_ratio: {agreement_ratio}
+findings: {findings}
+conditions: {conditions}
+---
+"""
+
+_REVIEWER_REPORT_PENDING = """\
+---
+verdict: pending
+evidence_items_checked: 0
+reviewer: consensus-gate
+reviewed_at: {reviewed_at}
+agreement_ratio: 0.0
+findings: []
+conditions: []
+note: "consensus evaluation failed or was skipped — will be re-evaluated on next approve"
+---
+"""
+
+
+def _parse_project_phase_from_command(command: str):
+    """Extract project name and optional --phase from a phase_manager.py approve command.
+
+    Returns (project_name, phase) tuple. phase may be None if --phase not given.
+    Example command:
+      sh ...phase_manager.py my-project approve --phase design
+    """
+    import shlex
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+
+    project_name = None
+    phase = None
+
+    # Find index of phase_manager.py in tokens
+    pm_idx = next(
+        (i for i, t in enumerate(tokens) if "phase_manager.py" in t),
+        None,
+    )
+    if pm_idx is None:
+        return None, None
+
+    # Tokens after phase_manager.py: project action [--phase name] [--other flags]
+    after = tokens[pm_idx + 1:]
+
+    # after[0] = project name (positional arg comes before action in phase_manager CLI)
+    # Format is: phase_manager.py <project> <action> [flags]
+    if len(after) >= 2:
+        project_name = after[0]
+        # after[1] should be "approve"
+        # Look for --phase flag
+        for i, tok in enumerate(after[2:], start=2):
+            if tok == "--phase" and i + 1 < len(after):
+                phase = after[i + 1]
+                break
+
+    # Safety: validate project name
+    if project_name:
+        import re as _re
+        if not _re.match(r'^[a-zA-Z0-9_-]{1,64}$', project_name):
+            project_name = None
+
+    return project_name, phase
+
+
+def _load_project_for_consensus(project_name: str):
+    """Load project state dict for consensus evaluation.
+
+    Returns (project_state_dict, project_dir_path) or (None, None) on failure.
+    project_state_dict contains at minimum 'complexity_score'.
+    """
+    try:
+        scripts_crew = _PLUGIN_ROOT / "scripts" / "crew"
+        if str(scripts_crew) not in sys.path:
+            sys.path.insert(0, str(scripts_crew))
+
+        from phase_manager import load_project_state, get_project_dir
+        state = load_project_state(project_name)
+        if state is None:
+            return None, None
+
+        project_dir = get_project_dir(project_name)
+
+        # Convert dataclass to dict (handles both dataclass and plain dict)
+        try:
+            import dataclasses
+            if dataclasses.is_dataclass(state):
+                state_dict = dataclasses.asdict(state)
+            else:
+                state_dict = dict(state)
+        except Exception:
+            state_dict = {"complexity_score": getattr(state, "complexity_score", 0)}
+
+        return state_dict, project_dir
+    except Exception:
+        return None, None
+
+
+def _resolve_phase_for_consensus(project_state_dict: dict, explicit_phase) -> str:
+    """Resolve which phase was just approved.
+
+    Uses explicit_phase if provided, else current_phase from project state.
+    """
+    if explicit_phase:
+        return str(explicit_phase)
+
+    # project_state_dict may have current_phase directly or nested
+    phase = project_state_dict.get("current_phase")
+    if phase:
+        return str(phase)
+
+    return "unknown"
+
+
+def _load_phases_config() -> dict:
+    """Load phases.json from .claude-plugin/. Returns {} on failure."""
+    try:
+        phases_file = _PLUGIN_ROOT / ".claude-plugin" / "phases.json"
+        if phases_file.exists():
+            return json.loads(phases_file.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def _build_reviewer_report_yaml(verdict: str, consensus_result: dict) -> str:
+    """Build the YAML frontmatter block for reviewer-report.md from consensus result."""
+    agreement_ratio = consensus_result.get("agreement_ratio", 0.0)
+    try:
+        agreement_ratio = round(float(agreement_ratio), 4)
+    except (TypeError, ValueError):
+        agreement_ratio = 0.0
+
+    # Collect findings from consensus_points
+    findings_raw = consensus_result.get("consensus_points", [])
+    findings_list = []
+    for fp in findings_raw[:10]:  # cap at 10
+        if isinstance(fp, dict):
+            text = fp.get("point", fp.get("description", str(fp)))
+        else:
+            text = str(fp)
+        # YAML-safe single-line entry
+        findings_list.append(
+            '  - "' + text[:200].replace('"', "'") + '"'
+        )
+
+    # Collect conditions from consensus result
+    conditions_raw = consensus_result.get("conditions", []) or []
+    conditions_list = []
+    for cond in conditions_raw[:10]:
+        if isinstance(cond, dict):
+            text = cond.get("description", str(cond))
+        else:
+            text = str(cond)
+        conditions_list.append(
+            '  - "' + text[:200].replace('"', "'") + '"'
+        )
+
+    evidence_count = len(findings_raw) + len(
+        consensus_result.get("dissenting_views", []) or []
+    )
+
+    findings_yaml = "[\n" + "\n".join(findings_list) + "\n]" if findings_list else "[]"
+    conditions_yaml = "[\n" + "\n".join(conditions_list) + "\n]" if conditions_list else "[]"
+
+    return _REVIEWER_REPORT_HEADER.format(
+        verdict=verdict.lower(),
+        evidence_items_checked=evidence_count,
+        reviewed_at=_now_iso(),
+        agreement_ratio=agreement_ratio,
+        findings=findings_yaml,
+        conditions=conditions_yaml,
+    )
+
+
+def _write_reviewer_report(
+    phase_dir: "Path",
+    verdict: str,
+    consensus_result: dict,
+    eval_id: str,
+) -> None:
+    """Emit wicked.garden.consensus.gate_completed — projector materialises the file.
+
+    Site 3 of bus-cutover (#746, PR #799).  Pre-PR-#799 this helper did
+    write-then-emit: it read ``report_path.exists()`` to choose
+    create-vs-append, wrote the file, then emitted the bus event.  PR #799
+    deleted the source-side disk writes — the projector handler
+    ``_consensus_gate_completed`` is now the canonical writer AND owns the
+    branch decision (it reads disk state at projection time, eliminating
+    the source/projector race).
+
+    ``eval_id`` is threaded from ``_handle_bash_consensus`` so the
+    chain_id stays unique across emits in one hook invocation (bus-chain-id
+    dedupe gotcha).  The ``branch`` payload field is set to ``"append"``
+    for mixed-version safety: pre-PR-#799 daemons treat ``"append"`` as
+    "append-if-exists, create-if-absent" — exactly the right semantics for
+    BOTH the first event (file absent → create) and subsequent events
+    (file exists → append).  ``"auto"`` or any other value would fall into
+    the pre-#799 daemon's create/overwrite path on the second event and
+    clobber existing content during a mixed-version rollout.  Post-#799
+    daemons ignore ``branch`` and decide from disk state at projection time.
+
+    ``_bus.emit_event`` is non-raising — no try/except wrapper needed here.
+    """
+    yaml_block = _build_reviewer_report_yaml(verdict, consensus_result)
+
+    # Extract project_id and phase from phase_dir for payload + chain_id.
+    # phase_dir layout: {project_dir}/phases/{phase}
+    phase = phase_dir.name
+    project_id = phase_dir.parents[1].name
+
+    if _bus_as_truth_flag_on():
+        from _bus import emit_event  # noqa: PLC0415 — lazy import per hook pattern
+        # raw_payload = yaml_block (just this section).  The projector
+        # decides create-vs-append by inspecting disk state at projection
+        # time (PR #799 — projector self-deciding, eliminates source-side
+        # race against the projector).
+        emit_event(
+            "wicked.garden.consensus.gate_completed",
+            {
+                "project_id": project_id,
+                "phase": phase,
+                "verdict": verdict,
+                "eval_id": eval_id,
+                # ``branch="append"`` is mixed-version safe — pre-#799
+                # daemons treat append as "append-if-exists, create-if-
+                # absent"; post-#799 daemons ignore the hint entirely
+                # and decide from disk state.
+                "branch": "append",
+                "raw_payload": yaml_block,
+            },
+            chain_id=f"{project_id}.{phase}.consensus.{eval_id}",
+        )
+
+
+def _write_pending_reviewer_report(phase_dir: "Path", eval_id: str) -> None:
+    """Emit wicked.garden.consensus.gate_pending — projector materialises the file.
+
+    Fires when consensus evaluation fails.  The projector handler
+    ``_consensus_gate_pending`` materialises the pending placeholder ONLY
+    when reviewer-report.md does not already exist — it never overwrites a
+    real result (the no-clobber invariant moved into the projector in
+    PR #799 along with the legacy direct-write deletion).
+
+    ``eval_id`` MUST be threaded from the caller — no consensus_result is
+    available on this failure path, so the caller mints eval_id at the
+    entry point and passes it in explicitly (Option A from the pre-impl
+    council).
+
+    ``_bus.emit_event`` is non-raising — no try/except wrapper needed here.
+    """
+    phase = phase_dir.name
+    project_id = phase_dir.parents[1].name
+    pending_content = _REVIEWER_REPORT_PENDING.format(reviewed_at=_now_iso())
+
+    if _bus_as_truth_flag_on():
+        from _bus import emit_event  # noqa: PLC0415 — lazy import per hook pattern
+        # raw_payload = full pending template; projector writes it only if
+        # no reviewer-report.md exists yet (no-clobber invariant lives in
+        # the projector handler).
+        emit_event(
+            "wicked.garden.consensus.gate_pending",
+            {
+                "project_id": project_id,
+                "phase": phase,
+                "eval_id": eval_id,
+                "raw_payload": pending_content,
+            },
+            chain_id=f"{project_id}.{phase}.consensus.{eval_id}",
+        )
+
+
+def _handle_bash_consensus(tool_input: dict, tool_response) -> dict:
+    """Async consensus gate — fires after phase_manager.py approve on high-complexity projects.
+
+    FAST EARLY-EXIT: Returns immediately if the Bash command is not a
+    phase_manager.py approve call (the vast majority of Bash invocations).
+
+    On match:
+    1. Parse project name and phase from the command.
+    2. Load project state. If complexity < 5, skip.
+    3. Invoke consensus_gate.evaluate_consensus_gate() directly (this process is async).
+    4. Write result to phases/{phase}/reviewer-report.md.
+    5. If evaluation fails, write a pending report. Never block.
+
+    """
+    # --- Fast early-exit: only act on phase_manager.py approve ---
+    command = (tool_input.get("command") or "")
+    if "phase_manager.py" not in command or "approve" not in command:
+        return {"continue": True}
+
+    # Verify the command contains both keywords in the right order
+    # (avoid false matches on e.g. "grep approve phase_manager.py")
+    pm_pos = command.find("phase_manager.py")
+    approve_pos = command.find("approve", pm_pos)
+    if pm_pos < 0 or approve_pos < 0:
+        return {"continue": True}
+
+    # --- Parse project name and phase from command ---
+    project_name, explicit_phase = _parse_project_phase_from_command(command)
+    if not project_name:
+        return {"continue": True}
+
+    # --- Load project state ---
+    project_state_dict, project_dir = _load_project_for_consensus(project_name)
+    if project_state_dict is None or project_dir is None:
+        return {"continue": True}
+
+    # --- Complexity gate: skip if complexity < 5 ---
+    try:
+        complexity = int(project_state_dict.get("complexity_score") or 0)
+    except (TypeError, ValueError):
+        complexity = 0
+
+    if complexity < 5:
+        return {"continue": True}
+
+    # --- Determine which phase was just approved ---
+    phase = _resolve_phase_for_consensus(project_state_dict, explicit_phase)
+    phase_dir = project_dir / "phases" / phase
+
+    # --- Load phases config and check if consensus is configured for this phase ---
+    phases_config = _load_phases_config()
+    phase_config = phases_config.get(phase, {})
+    proposers = phase_config.get("consensus_proposers", [])
+    consensus_threshold = phase_config.get("consensus_threshold")
+
+    # If phase has no consensus config, check for a generic threshold of 5
+    if not proposers:
+        # Default proposers for unconfigured phases at high complexity
+        proposers = ["engineering", "quality-engineering", "product"]
+    if consensus_threshold is None:
+        consensus_threshold = 5
+
+    # Final consensus threshold check
+    try:
+        if complexity < int(consensus_threshold):
+            return {"continue": True}
+    except (TypeError, ValueError):
+        pass
+
+    # --- Mint eval_id ONCE at the entry point (Finding #2 fix) ---
+    # Per the bus-chain-id uniqueness gotcha, every emit in this invocation
+    # must carry a per-invocation token.  Mint here — before any try block —
+    # so the success path, pending path, and exception path all reuse the
+    # same value.  eval_id is the per-INVOCATION token, not a per-RESULT
+    # token; consensus_result.get("eval_id") is NOT preferred here.
+    # Width: uuid4().hex[:16] == 64 bits (matches Site 2's PR #762 widening).
+    eval_id: str = uuid.uuid4().hex[:16]
+
+    # --- Run consensus evaluation ---
+    try:
+        scripts_crew = _PLUGIN_ROOT / "scripts" / "crew"
+        if str(scripts_crew) not in sys.path:
+            sys.path.insert(0, str(scripts_crew))
+
+        import consensus_gate as _cg
+
+        # Inject proposers into phases_config if not present (default fallback)
+        if phase not in phases_config:
+            phases_config[phase] = {
+                "consensus_threshold": consensus_threshold,
+                "consensus_proposers": proposers,
+                "strong_dissent_blocks": True,
+                "confidence_threshold": 0.7,
+            }
+
+        consensus_result = _cg.evaluate_consensus_gate(
+            project_dir=str(project_dir),
+            phase=phase,
+            project_state=project_state_dict,
+            phases_config=phases_config,
+        )
+
+        if consensus_result is None:
+            # No gate-result.json to evaluate — not an error, just nothing to do
+            return {"continue": True}
+
+        verdict = consensus_result.get("result", "pending").lower()
+        if verdict not in ("approved", "conditional", "rejected"):
+            # Map gate result codes to reviewer-report verdicts
+            verdict_map = {"approve": "approved", "reject": "rejected",
+                           "conditional": "conditional"}
+            verdict = verdict_map.get(verdict, "pending")
+
+        _write_reviewer_report(phase_dir, verdict, consensus_result, eval_id)
+        _log("crew", "info", "consensus_gate.complete",
+             detail={"project": project_name, "phase": phase, "verdict": verdict,
+                     "complexity": complexity})
+
+    except Exception as exc:
+        # Fail-open: write pending report, log error, never crash.
+        # Reuse the eval_id minted at the entry point — never mint a second
+        # UUID here.  This ensures the exception-path chain_id is consistent
+        # with what the success path would have emitted.
+        try:
+            _write_pending_reviewer_report(phase_dir, eval_id)
+            _log("crew", "warn", "consensus_gate.error",
+                 ok=False, detail={"project": project_name, "phase": phase,
+                                   "error": str(exc)[:200]})
+        except Exception:
+            pass
+
+    return {"continue": True}
+
+
+# ---------------------------------------------------------------------------
+# Handler: Bash (general activity tracking)
+# ---------------------------------------------------------------------------
+
+# Theme 9: word-boundary check for search-tool invocations.  The discovery
+# hint must NOT fire on benign references like ``echo "use grep instead"``
+# or comments.  A real invocation appears at start-of-line/command-start or
+# after a shell separator (``;``, ``&&``, ``||``, ``|``, ``&``, newline).
+#
+# Precision rules:
+#   * Allow optional leading whitespace after ``^`` and after each separator,
+#     so ``"  grep pattern"`` and ``"ls;   grep foo"`` both match.
+#   * Use ``\b`` before each tool name — without it, ``"ls; tag"`` would
+#     false-match ``ag`` inside ``tag``.
+#   * Accept multi-char ``&&`` and ``||`` as well as single ``;`` ``|`` ``&``;
+#     ``&&`` must precede ``&`` (and ``||`` precede ``|``) in the alternation
+#     so the longer separator wins the leftmost-match.
+_SEARCH_INVOCATION_RE = re.compile(
+    r"(?:^\s*|[\n;]\s*|&&\s*|\|\|\s*|[|&]\s*)\b(?:grep|rg|ripgrep|ag)\b",
+)
+
+
+def _handle_bash(tool_input: dict, tool_response) -> dict:
+    """Track bash activity.
+
+    The claim sentinel used to ref-watch here on every Bash call; it moved to
+    the Stop hook where it is claim-gated (fires only when the turn's final
+    message asserts done/passing/shipped). See scripts/sentinel/invariants.py
+    ::claim_tick and hooks/scripts/stop.py. Publish-time protection (an actual
+    push to main or a tag) remains the block tier in scripts/sentinel/pre_push.py.
+    """
+    try:
+        from _session import SessionState
+        state = SessionState.load()
+        bash_count = (getattr(state, "bash_count", None) or 0) + 1
+        state.update(bash_count=bash_count)
+        state.save()
+    except Exception:
+        pass
+    return {"continue": True}
+
+
+# ---------------------------------------------------------------------------
+# Handler: PostToolUseFailure
+# (failure counting + threshold alerts)
+# ---------------------------------------------------------------------------
+
+_FAILURE_THRESHOLD_DEFAULT = 3
+_MISMATCH_SIGNALS = [
+    "failed", "not working", "broken", "error", "couldn't", "unable", "blocked"
+]
+
+# Patterns that indicate a missing CLI or Python module
+_MISSING_TOOL_RE = [
+    re.compile(r"command not found:\s*(\S+)"),
+    re.compile(r"not found:\s*(\S+)"),
+]
+_MISSING_MODULE_RE = [
+    re.compile(r"ModuleNotFoundError: No module named ['\"](\S+?)['\"]"),
+    re.compile(r"ImportError: No module named ['\"](\S+?)['\"]"),
+]
+
+
+def _detect_missing_tool(error_text: str) -> str | None:
+    """Check if error indicates a missing tool/module. Returns a prereq-doctor hint or None."""
+    if not error_text:
+        return None
+    try:
+        plugin_root = Path(os.environ.get("CLAUDE_PLUGIN_ROOT", ".")).resolve()
+        doctor = plugin_root / "scripts" / "platform" / "prereq_doctor.py"
+        if not doctor.exists():
+            return None
+
+        import subprocess as _sp
+        proc = _sp.run(
+            [sys.executable, str(doctor), "diagnose", error_text],
+            capture_output=True, text=True, timeout=5,
+        )
+        if proc.returncode != 0:
+            return None
+        diag = json.loads(proc.stdout)
+        if diag.get("error_type") == "unknown":
+            return None
+
+        # Build a concise hint for the model
+        if diag.get("fix") == "uv_sync":
+            return (
+                f"[Prereq Doctor] Missing Python module '{diag.get('module')}'. "
+                f"Fix: run `uv sync` from the plugin root. "
+                f"Or use: Skill(skill=\"wicked-garden-platform\", args=\"prereq-doctor check uv\")"
+            )
+        if diag.get("status") == "missing":
+            install_cmd = diag.get("install_cmd", "")
+            return (
+                f"[Prereq Doctor] CLI '{diag.get('cli', diag.get('tool'))}' not installed. "
+                f"Install with: `{install_cmd}` — "
+                f"Ask the user before installing. "
+                f"Or use: Skill(skill=\"wicked-garden-platform\", args=\"prereq-doctor check {diag.get('tool')}\")"
+            )
+        return None
+    except Exception:
+        return None
+
+
+def _handle_failure(payload: dict) -> dict:
+    """PostToolUseFailure: detect missing tools, count failures, queue issue at threshold."""
+    tool_name = payload.get("tool_name", "unknown")
+    tool_error = payload.get("tool_error", "") or payload.get("tool_use_error", "")
+
+    # --- Missing tool detection (fires immediately, no threshold) ---
+    prereq_hint = _detect_missing_tool(str(tool_error))
+    if prereq_hint:
+        return {"continue": True, "systemMessage": prereq_hint}
+
+    # --- General failure counting (existing behavior) ---
+    try:
+        threshold = int(os.environ.get("WICKED_ISSUE_THRESHOLD", str(_FAILURE_THRESHOLD_DEFAULT)))
+    except (ValueError, TypeError):
+        threshold = _FAILURE_THRESHOLD_DEFAULT
+
+    try:
+        from _session import SessionState
+        state = SessionState.load()
+        counts = state.failure_counts or {}
+        counts[tool_name] = counts.get(tool_name, 0) + 1
+        current_count = counts[tool_name]
+        state.update(failure_counts=counts)
+
+        if current_count >= threshold:
+            record = {
+                "type": "tool_failure",
+                "tool": tool_name,
+                "count": current_count,
+                "last_error": str(tool_error)[:500],
+                "session_id": _get_session_id(),
+                "ts": _now_iso(),
+            }
+            pending = state.pending_issues or []
+            pending.append(record)
+            counts[tool_name] = 0
+            state.update(failure_counts=counts, pending_issues=pending)
+
+            return {
+                "continue": True,
+                "systemMessage": (
+                    f"[Issue Reporter] {current_count} {tool_name} failures — issue queued."
+                ),
+            }
+    except Exception:
+        pass
+
+    return {"continue": True}
+
+
+def _handle_task_update_mismatch(tool_input: dict) -> dict:
+    """Detect task completion mismatch signals (task marked done but looks blocked)."""
+    if tool_input.get("status") != "completed":
+        return {"continue": True}
+
+    subject = tool_input.get("subject", "") or ""
+    description = tool_input.get("description", "") or ""
+    task_id = tool_input.get("taskId", "") or ""
+
+    combined = (subject + " " + description).lower()
+    found_signal = next((s for s in _MISMATCH_SIGNALS if s in combined), None)
+
+    if found_signal:
+        record = {
+            "type": "task_mismatch",
+            "task_id": task_id,
+            "subject": subject[:200],
+            "signal": found_signal,
+            "detail": description[:300],
+            "ts": _now_iso(),
+        }
+        try:
+            from _session import SessionState
+            state = SessionState.load()
+            pending = state.pending_issues or []
+            pending.append(record)
+            state.update(pending_issues=pending)
+        except Exception:
+            pass
+
+    return {"continue": True}
+
+
+# ---------------------------------------------------------------------------
+# Observability trace writer
+# ---------------------------------------------------------------------------
+
+def _write_trace(payload: dict) -> None:
+    """Write a trace entry to a session-scoped JSONL file in $TMPDIR."""
+    if os.environ.get("WICKED_TRACE_ACTIVE"):
+        return
+    try:
+        os.environ["WICKED_TRACE_ACTIVE"] = "1"
+        session_id = _get_session_id()
+        tool_name = payload.get("tool_name", "")
+        event = payload.get("hook_event_name", "PostToolUse")
+        ts = _now_iso()
+
+        entry = {
+            "ts": ts,
+            "session_id": session_id,
+            "tool": tool_name,
+            "event": event,
+        }
+
+        tmpdir = os.environ.get("TMPDIR") or __import__("tempfile").gettempdir()
+        trace_file = Path(tmpdir) / f"wicked-trace-{session_id}.jsonl"
+        with open(trace_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except Exception:
+        pass
+    finally:
+        os.environ.pop("WICKED_TRACE_ACTIVE", None)
+
+
+# ---------------------------------------------------------------------------
+# Turn progress visibility (Issue #323)
+# ---------------------------------------------------------------------------
+
+_TURN_STATUS_THRESHOLD_SECS = 120  # 2 minutes
+
+
+def _check_turn_progress(tool_name: str) -> str | None:
+    """Increment turn tool count and return a status note if the turn is long-running.
+
+    Returns a status string when elapsed time exceeds _TURN_STATUS_THRESHOLD_SECS,
+    or None if the turn is still short, state is unavailable, or the [Status]
+    banner has already fired this turn (v9.2.12 per-turn latch).
+
+    v9.2.12: Pre-fix, the [Status] banner re-fired on every PostToolUse once
+    the 2-minute threshold tripped — meaning every long turn surfaced N
+    redundant "running for X min, Y tool calls so far" banners (one per
+    subsequent tool call). The `last_status_turn` latch (declared on
+    SessionState, written here) suppresses re-emission within the same turn.
+    A new turn (turn_count incremented by prompt_submit) re-arms the banner.
+    """
+    try:
+        from _session import SessionState
+        state = SessionState.load()
+
+        # Increment tool count
+        new_count = (state.turn_tool_count or 0) + 1
+        state.update(turn_tool_count=new_count)
+
+        # Check elapsed time
+        turn_start = state.turn_start_ts
+        if not turn_start:
+            return None
+
+        start_dt = datetime.fromisoformat(turn_start.replace("Z", "+00:00"))
+        now_dt = datetime.now(timezone.utc)
+        elapsed_secs = (now_dt - start_dt).total_seconds()
+
+        if elapsed_secs < _TURN_STATUS_THRESHOLD_SECS:
+            return None
+
+        # Per-turn latch (v9.2.12): suppress re-emission once shown this turn.
+        current_turn = state.turn_count or 0
+        if current_turn and current_turn == (state.last_status_turn or 0):
+            return None
+        state.update(last_status_turn=current_turn)
+
+        elapsed_mins = int(elapsed_secs / 60)
+
+        # Build status note
+        parts = [
+            f"[Status] This turn has been running for {elapsed_mins} "
+            f"minute{'s' if elapsed_mins != 1 else ''}. "
+            f"{new_count} tool call{'s' if new_count != 1 else ''} so far."
+        ]
+
+        # Include active crew phase/specialist if available
+        active_project = state.active_project
+        if active_project and isinstance(active_project, dict):
+            phase = active_project.get("current_phase", "")
+            specialist = active_project.get("current_specialist", "")
+            if phase:
+                detail = f"Active crew phase: {phase}"
+                if specialist:
+                    detail += f" ({specialist})"
+                parts.append(detail)
+
+        return " ".join(parts)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Latency profiling (Issue #312) — cumulative PostToolUse timing in SessionState
+# ---------------------------------------------------------------------------
+
+def _record_latency(handler_label: str, handler_ms: int, total_ms: int) -> None:
+    """Accumulate PostToolUse latency in SessionState for profiling.
+
+    Updates three fields:
+      - post_tool_total_ms:    cumulative wall-clock time across all invocations
+      - post_tool_call_count:  total invocation count
+      - post_tool_handler_ms:  per-handler cumulative ms (keyed by handler_label)
+
+    Fails silently — never crashes the hook.
+    """
+    try:
+        from _session import SessionState
+        state = SessionState.load()
+        state.post_tool_total_ms = (state.post_tool_total_ms or 0) + total_ms
+        state.post_tool_call_count = (state.post_tool_call_count or 0) + 1
+        handler_breakdown = state.post_tool_handler_ms or {}
+        handler_breakdown[handler_label] = handler_breakdown.get(handler_label, 0) + handler_ms
+        state.post_tool_handler_ms = handler_breakdown
+        state.save()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Main dispatcher
+# ---------------------------------------------------------------------------
+
+def main():
+    _t0 = time.monotonic()
+
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        print(json.dumps({"continue": True}))
+        return
+
+    try:
+        tool_name = payload.get("tool_name", "")
+        tool_input = payload.get("tool_input", {}) or {}
+        has_error = "tool_error" in payload or "tool_use_error" in payload
+
+        _log("posttool", "debug", "hook.start", detail={"tool": tool_name})
+
+        # Write observability trace (low-priority, always runs)
+        _t_trace = time.monotonic()
+        _write_trace(payload)
+        _trace_ms = int((time.monotonic() - _t_trace) * 1000)
+
+        # --- Route by event type and tool name ---
+        handler_label = tool_name or "unknown"
+        _t_handler = time.monotonic()
+
+        # PostToolUseFailure path
+        if has_error:
+            handler_label = "failure"
+            result = _handle_failure(payload)
+        # Task-management tools — native task store is the source of truth.
+        # PreToolUse validates metadata; PostToolUse only runs the mismatch
+        # detector for TaskUpdate (status/subject/metadata consistency).
+        # v10 Phase 3 (#813 successor): also append a cross-session audit
+        # entry so verify_chain_emission can find tasks created in earlier
+        # sessions. The writer fails-open — any I/O error swallowed.
+        elif tool_name in ("TaskCreate", "TaskUpdate", "TodoWrite"):
+            handler_label = "TaskCreate|TaskUpdate|TodoWrite"
+            if tool_name == "TaskUpdate":
+                _handle_task_update_mismatch(tool_input)
+            if tool_name in ("TaskCreate", "TaskUpdate"):
+                try:
+                    from crew._task_audit_writer import append_task_audit
+                    append_task_audit(
+                        tool_name=tool_name,
+                        tool_input=tool_input,
+                        tool_response=payload.get("tool_response"),
+                        session_id=_get_session_id(),
+                    )
+                except Exception:
+                    pass  # fail-open per Phase 3 contract
+            result = {"continue": True}
+        # Write / Edit tools (async — quick operations only)
+        elif tool_name in ("Write", "Edit"):
+            handler_label = "Write|Edit"
+            result = _handle_write_edit(tool_input)
+        # Task (subagent dispatch + permission failure detection)
+        elif tool_name == "Task":
+            tool_response = payload.get("tool_response", {})
+            result = _handle_task_dispatch(tool_input, tool_response)
+        # Read (large-file warning + framework detection)
+        elif tool_name == "Read":
+            tool_response = payload.get("tool_response", "")
+            result = _handle_read(tool_input, tool_response)
+        # Bash (activity tracking + discovery hints + async consensus gate)
+        elif tool_name == "Bash":
+            tool_response = payload.get("tool_response", {})
+            result = _handle_bash(tool_input, tool_response)
+            # Tier 2 consensus gate (Issue #368) — fast-exits unless phase_manager approve
+            _handle_bash_consensus(tool_input, tool_response)
+        # Skill (memory compliance counter reset + pull-model tracking)
+        elif tool_name == "Skill":
+            result = _handle_skill(tool_input)
+        # Grep / Glob (discovery hints for search commands)
+        elif tool_name in ("Grep", "Glob"):
+            handler_label = "Grep|Glob"
+            result = _handle_grep_glob(tool_name, tool_input)
+        # All other tools — pass through
+        else:
+            handler_label = "passthrough"
+            result = {"continue": True}
+
+        _handler_ms = int((time.monotonic() - _t_handler) * 1000)
+
+        # Turn progress visibility (Issue #323): append status note on long turns
+        _t_turn = time.monotonic()
+        turn_status = _check_turn_progress(tool_name)
+        _turn_ms = int((time.monotonic() - _t_turn) * 1000)
+        if turn_status:
+            existing_msg = result.get("systemMessage", "")
+            if existing_msg:
+                result["systemMessage"] = existing_msg + "\n" + turn_status
+            else:
+                result["systemMessage"] = turn_status
+
+        # --- Latency profiling (Issue #312) ---
+        _total_ms = int((time.monotonic() - _t0) * 1000)
+        _record_latency(handler_label, _handler_ms, _total_ms)
+
+        _log("posttool", "verbose", "hook.latency", ms=_total_ms, detail={
+            "tool": tool_name,
+            "handler": handler_label,
+            "handler_ms": _handler_ms,
+            "trace_ms": _trace_ms,
+            "turn_progress_ms": _turn_ms,
+            "total_ms": _total_ms,
+        })
+
+        _log("posttool", "debug", "hook.end", ms=_total_ms)
+        print(json.dumps(result))
+
+    except Exception as e:
+        print(f"[wicked-garden] post_tool error: {e}", file=sys.stderr)
+        print(json.dumps({"continue": True}))
+
+
+if __name__ == "__main__":
+    main()

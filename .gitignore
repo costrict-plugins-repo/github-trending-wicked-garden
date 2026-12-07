@@ -1,0 +1,149 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+# but NOT the plugin-shipped qe helpers (Phase 6c)
+!scripts/qe/lib/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+cover/
+
+# Translations
+*.mo
+*.pot
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# pyenv
+.python-version
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Pyre type checker
+.pyre/
+
+# pytype
+.pytype/
+
+# Cython debug symbols
+cython_debug/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.project
+.pydevproject
+.settings/
+
+# OS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+
+# Temporary files
+*.tmp
+*.temp
+*.log
+*.bak
+
+.serena/
+.something-wicked/
+
+# Test output artifacts
+TEST-RESULTS.md
+COVERAGE_SUMMARY.md
+.wicked-qe/
+.wicked-testing/
+
+# Working directories
+experiments/
+phases/
+
+# wicked-brain index and server metadata
+.brain.db
+.brain.db-shm
+.brain.db-wal
+_meta/
+
+# Agent worktrees (ephemeral, created per-session)
+.claude/worktrees/
+
+# ScheduleWakeup runtime lock — ephemeral, session-local
+.claude/scheduled_tasks.lock
+
+# Gate 1 facilitator measurement artifact (narrow exception to *.log rule)
+!scripts/ci/facilitator_outputs/_measurement.log
+.hypothesis/
+
+# wicked-garden compiler: transient probe transcripts (regenerable)
+scripts/compiler/phase0/evidence/
+scripts/compiler/**/__pycache__/
+
+# codegraph local index (per-machine, do not commit)
+.codegraph/
+.wicked/
+!.wicked/checks.json
+.product/
+node_modules/
+tmp/

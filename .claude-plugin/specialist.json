@@ -1,0 +1,48 @@
+{
+  "plugin": "wicked-garden",
+  "_comment": "Specialist roles listed here are user-facing disciplines surfaced by crew for phase routing. Internal infrastructure domains (crew, mem, persona, search, jam) are NOT listed as specialists — they are invoked directly via their consolidated domain skills, not routed through the specialist dispatch system. Specialist roles resolve to context:fork worker skills (skills/<domain>-<role>/SKILL.md) via scripts/crew/specialist_resolver.py.",
+  "specialists": [
+    {
+      "name": "engineering",
+      "role": "engineering",
+      "description": "Full-stack engineering expertise spanning code quality, architecture, debugging, documentation, and implementation patterns.",
+      "enhances": ["design", "build", "review"]
+    },
+    {
+      "name": "platform",
+      "role": "devsecops",
+      "description": "DevSecOps specialist for security scanning, CI/CD pipelines, infrastructure, compliance, and incident response.",
+      "enhances": ["build", "review", "operate", "*"]
+    },
+    {
+      "name": "product",
+      "role": "product",
+      "description": "Product and design expertise spanning requirements, UX, customer voice, business strategy, accessibility, visual design review, mockups, and user flow analysis.",
+      "enhances": ["clarify", "design", "review"]
+    },
+    {
+      "name": "qe",
+      "role": "quality-engineering",
+      "description": "Quality Engineering specialist — in-catalog qe domain (Phase 6b). Crew dispatches QE workers by their wicked-garden-qe-* skill names (router: wicked-garden-qe). Covers test strategy, scenario generation, testability review, semantic alignment, risk assessment, test automation, evidence-gated acceptance testing, and shift-left quality practices.",
+      "enhances": ["clarify", "design", "qe", "build", "review", "operate", "*"]
+    },
+    {
+      "name": "data",
+      "role": "data-engineering",
+      "description": "Data engineering specialist providing expertise in pipeline design, data analysis, ML model guidance, and analytics architecture.",
+      "enhances": ["design", "build", "*"]
+    },
+    {
+      "name": "jam",
+      "role": "brainstorming",
+      "description": "Multi-perspective brainstorming with dynamic focus groups. Explores ideas through persona-based discussion rounds and synthesis.",
+      "enhances": ["clarify", "design", "build"]
+    },
+    {
+      "name": "agentic",
+      "role": "agentic-architecture",
+      "description": "Validates agentic application architecture, patterns, and design. Reviews agent implementations for safety, performance, and best practices.",
+      "enhances": ["design", "build", "review"]
+    }
+  ]
+}

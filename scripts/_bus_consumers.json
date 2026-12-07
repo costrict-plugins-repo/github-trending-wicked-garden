@@ -1,0 +1,22 @@
+{
+  "_comment": "Consumer registry \u2014 max 8 active consumers. Review gate for additions.",
+  "max_consumers": 8,
+  "consumers": [
+    {
+      "id": "crew:auto-advance",
+      "event_filter": "wicked.garden.gate.decided",
+      "domain": "crew",
+      "description": "Auto-advances phase for complexity \u2264 2 projects with auto_advance=true",
+      "module": "scripts/crew/_bus_consumers.py",
+      "added": "2026-04-13"
+    },
+    {
+      "id": "jam:synthesis-trigger",
+      "event_filter": "wicked.garden.persona.contributed",
+      "domain": "jam",
+      "description": "Emits wicked.garden.session.synthesis_ready when all Round 1 personas have contributed or 120s elapsed",
+      "module": "scripts/jam/_bus_consumers.py",
+      "added": "2026-04-17"
+    }
+  ]
+}

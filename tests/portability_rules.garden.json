@@ -1,0 +1,403 @@
+{
+  "$comment": "GARDEN-ONLY portability rules, layered on top of the CANONICAL parity fixture tests/portability_rules.json (vendored byte-for-byte from wicked-crew packages/crew/tests/fixtures/portability_rules.json — never edit that file here; re-vendor it and update tests/test_portability_fixture_parity.py). The shared tokens (plugin-root, skill-dir-var, cwd-script, relative-link, cross-skill-path, requires-harness:claude) and ALL their semantics — regexes, fence walk, option skipping, existence, ../ resolution — live only in the canonical file and are derived by the same engine crew uses. This file holds what garden's authoring convention adds on top: the exact `## Runtime` block, the name-based cross-ref resolver, the slash-form ban, the bare-script-span extension of cwd-script, the stricter bare-identifier check, the `verdict-spelling` grammar, and — since L6 B0 (D-21, cross-CLI skill format, docs/cross-cli-skill-format.md) — the eight cross-CLI tokens — strict since B18 (2026-10): every hit fails; the per-(token, file) baseline that tolerated HEAD hits while the qe batches translated the catalog is gone. The former Claude-first fallback sentences (fork-no-fallback / dispatch-no-fallback / ask-no-fallback) are retired: the Claude shape itself is the finding now. Regexes stay in the ECMAScript/Python common subset.",
+  "version": 1,
+  "canonical_fixture": "tests/portability_rules.json",
+  "identifiers": {
+    "plugin-root": "CLAUDE_PLUGIN_ROOT",
+    "skill-dir-var": "CLAUDE_SKILL_DIR"
+  },
+  "regex": {
+    "skill_name": "(?<![A-Za-z0-9_-])(wicked-garden-[a-z0-9]+(?:-[a-z0-9]+)*)(?![A-Za-z0-9_-])",
+    "slash_form": "(?<![A-Za-z0-9_})/])/wicked-garden:[a-z]",
+    "bare_script_span": "`((?:scripts|hooks)/[A-Za-z0-9_./-]+\\.(?:py|mjs|js|cjs|sh))(\\s+[^`]+)`",
+    "bare_script_line": "^(\\s*)(?:\\$ )?((?:scripts|hooks)/[A-Za-z0-9_./-]+\\.(?:py|mjs|js|cjs|sh))(\\s.*)?$",
+    "verdict_line": "^\\s*VERDICT[:=]",
+    "verdict_legacy_footer": "^\\s*VERDICT=(?:PASS|FAIL|\\{PASS\\|FAIL\\}) REVIEWER=wicked-garden-qe-[a-z0-9-]+ RUN_ID=\\{RUN_ID\\}\\s*$",
+    "plugin_data_path": "`\\.claude-plugin/[^`\\s]+`",
+    "plugin_data_reader": "\\bwicked-garden run\\s"
+  },
+  "launcher": {
+    "bin": "wicked-garden",
+    "verbs": [
+      "run",
+      "python",
+      "path"
+    ],
+    "runtime_heading": "## Runtime",
+    "runtime_block": "## Runtime\nScript-backed steps use the `wicked-garden` launcher: `wicked-garden run <plugin-root-relative path, e.g. scripts/…> [args]`. It is on PATH after `npm i -g wicked-garden`; otherwise use `npx wicked-garden run …`; inside a wicked-crew run it is `\"$WICKED_GARDEN_ROOT/scripts/wicked-garden\"`.\nIf none of these is available, or Python 3 is missing, skip the script-backed step, say so, and follow the manual alternative where one is given next to it — never invent the script's output.\nRelative paths in this skill are relative to the directory that contains this SKILL.md."
+  },
+  "skill_names": {
+    "exemption_marker": "<!-- not-a-skill -->",
+    "exemption_marker_scope": "token: the marker must directly follow the wicked-garden-<x> token (an optional closing quote/backtick and spaces may sit between); a marker elsewhere on the line exempts nothing"
+  },
+  "cross_cli": {
+    "$comment": "The eight cross-CLI tokens (L6 B0; claude-tool-call added by the B7 fold, review-garden-1153 M1). Detectors run over every skills/**/*.md body (frontmatter tokens over SKILL.md frontmatter); a line carrying historical_marker is never a hit; prose inside a Hand-off paragraph (a paragraph whose first line matches handoff_regex) is exempt from claude-only-prose — the Hand-off paragraph is the ONE cross-CLI dispatch shape. closed_frontmatter_keys mirrors scripts/_skill_meta.CLOSED_KEYS (the test pins the two equal).",
+    "tokens": [
+      "claude-frontmatter-key",
+      "claude-dispatch",
+      "claude-only-prose",
+      "handoff-missing",
+      "retired-product-ref",
+      "description-too-long",
+      "skill-too-large",
+      "claude-tool-call"
+    ],
+    "closed_frontmatter_keys": [
+      "compatibility",
+      "description",
+      "license",
+      "mandates",
+      "metadata",
+      "name"
+    ],
+    "dispatch_regex": "(?<!= )(?<!=)(?<!new )(?<!: )(?<!:)\\b(?:Task|Agent)\\((?=\\s*(?:[\"'`{]|\\.\\.\\.|…|[A-Za-z_][A-Za-z0-9_]*\\s*=|[A-Z][A-Za-z]*\\s*,|$))|\\b(?:Skill|TaskCreate|TaskUpdate|TodoWrite)\\((?=\\s*(?:[\"'`{]|\\.\\.\\.|…|[A-Za-z_][A-Za-z0-9_]*\\s*=|[A-Z][A-Za-z]*\\s*,|$))|\\bsubagent_type\\b|\\bAskUserQuestion\\b",
+    "tool_call_regex": "\\b(?:Read|Write|Edit|MultiEdit|Bash|Glob|Grep|WebFetch|WebSearch|NotebookEdit)\\((?=\\s*(?:[\"'`{]|\\.\\.\\.|…|[A-Za-z_][A-Za-z0-9_]*\\s*=|[A-Z][A-Za-z]*\\s*,|$))",
+    "prose_regex": "Claude Code|\\.claude/|\\b(?:Read|Write|Edit|MultiEdit|Bash|Glob|Grep|WebFetch|WebSearch|NotebookEdit)\\s+tool\\b|\\bthe\\s+(?:Task|Skill|Agent)\\s+tool\\b",
+    "retired_product_regex": "\\bwicked-(?:testing|brain|signals|loom)\\b",
+    "handoff_regex": "^\\s*(?:\\*\\*|_|#+\\s*)?Hand-off\\b",
+    "historical_marker": "<!-- historical -->",
+    "description_max_chars": 1024,
+    "skill_max_bytes": 24576,
+    "skill_max_lines": 500
+  },
+  "verdict_spelling": {
+    "$comment": "verdict-spelling (FIX-IT-ALL L6-0, D-9 text half). wicked-core's evaluator gate reads the LAST line of an evaluator unit's output matching regex.verdict_line and passes ONLY on the token PASS; every other token or a missing line parks the run at the human gate. Garden text therefore asks for nothing but the two spellings (or the template) on such a line. legacy_footer_files: qe specialists still carrying the pre-12.37 `VERDICT=PASS|FAIL|{PASS|FAIL} REVIEWER=… RUN_ID=…` footer — it parses as PASS/FAIL so it is tolerated THERE ONLY; the qe batches (B14-B17) rewrite each footer to the grammar and delete its entry in the same change, and a listed file with no footer left fails tests/test_skill_portability.py (stale baseline). Never add a file here to silence the lint.",
+    "allowed": [
+      "VERDICT: PASS",
+      "VERDICT: FAIL",
+      "VERDICT: PASS|FAIL"
+    ],
+    "legacy_footer_files": []
+  },
+  "codemod": {
+    "shell_langs_extra": [
+      "yaml",
+      "yml"
+    ],
+    "launcher_prefix_by_file": {
+      "skills/qe/refs/campaign-ci.md": "npx wicked-garden@12"
+    },
+    "note": "the codemod (scripts/wg/portability_codemod.py, dev tooling) rewrites MORE than the lint judges — yaml/yml fences too, since a CI template's `run:` lines are shell — rewriting toward the launcher is always safe"
+  },
+  "tokens": [
+    {
+      "token": "plugin-root",
+      "garden_extension": "garden also fails on the bare identifier CLAUDE_PLUGIN_ROOT anywhere under skills/ (crew: the `${…}` marker only)",
+      "garden": "fail"
+    },
+    {
+      "token": "skill-dir-var",
+      "garden_extension": "garden also fails on the bare identifier CLAUDE_SKILL_DIR",
+      "garden": "fail"
+    },
+    {
+      "token": "cwd-script",
+      "garden_extension": "a bare `scripts/<x>.py <args>` code span, or a shell-fence line that starts with such a path and is not a `\\` continuation, with no interpreter at all — an instruction no host can execute — when the path exists at the plugin root and not inside the referencing skill",
+      "garden": "fail"
+    },
+    {
+      "token": "plugin-data-path",
+      "rule": "each backticked `.claude-plugin/<file>` named in body prose (.md under skills/, frontmatter excluded) must be resolved in its own paragraph: by `wicked-garden path .claude-plugin/<file>` naming that very file, or by a fenced `wicked-garden run …` reader attached to the paragraph whose script basename is that file's stem, with `-` read as `_` (`scripts/crew/stack_registry.py` reads `stack-registry.json`; an argument such as `--archetypes` or a longer name such as `archetypes_v11.py` does not count). The path may be quoted. A paragraph ends at a blank line outside a fence or where a new list item starts. OpenCode, Pi and Antigravity copy only the skill directories, so the bare plugin-root path does not exist there (#1413)",
+      "garden": "fail"
+    },
+    {
+      "token": "unresolved-skill-name",
+      "rule": "a wicked-garden-<x> name (prose, .md files) that no SKILL.md declares; template forms (`{`, or followed by `-` as in wicked-garden-qe-{a, b} / wicked-garden-qe-* / wicked-garden-<x>) are skipped; the inline marker `<!-- not-a-skill -->` placed DIRECTLY AFTER a token (`wicked-garden-x` <!-- not-a-skill -->) declares that token an identifier (an evaluator id, a sibling plugin), not a cross-ref — the design scopes this token to dispatch/cross-refs and the marker keeps that declaration next to the text instead of in a central allowlist (which stays empty)",
+      "garden": "fail"
+    },
+    {
+      "token": "missing-runtime-preamble",
+      "rule": "a skill whose own files use `wicked-garden run|python|path` must carry the exact ## Runtime block in its SKILL.md",
+      "garden": "fail"
+    },
+    {
+      "token": "slash-form",
+      "rule": "a /wicked-garden:<x> slash form in a skill BODY (frontmatter descriptions may keep 'former /wicked-garden:x invocation' trigger phrases) — skills are not slash commands on any CLI",
+      "garden": "fail"
+    },
+    {
+      "token": "verdict-spelling",
+      "rule": "a line-leading `VERDICT[:=]` line in any skills/**/*.md (fenced blocks included — the contract templates live in fences) must be exactly `VERDICT: PASS`, `VERDICT: FAIL` or the template `VERDICT: PASS|FAIL`; CONDITIONAL / APPROVE / REJECT / SKIP are not verdicts; the legacy `VERDICT=… REVIEWER=… RUN_ID=…` footer is tolerated only in verdict_spelling.legacy_footer_files; nothing that is not line-leading is judged (`**VERDICT: …**`, a backticked mention, `### Verdict:`, a lowercase `verdict:` record line, a mid-line mention)",
+      "garden": "fail"
+    },
+    {
+      "token": "claude-frontmatter-key",
+      "rule": "a SKILL.md whose frontmatter carries a top-level key outside the closed cross-CLI set {name, description, license, compatibility, metadata, mandates} — context, subagent_type, allowed-tools, model, effort, max-turns, color, user-invocable, phase_relevance, … are Claude Code plugin hints no other CLI reads; role/phases/archetypes move under `metadata:` (string→string), the rest are dropped",
+      "garden": "fail"
+    },
+    {
+      "token": "claude-dispatch",
+      "rule": "a body line that calls a Claude Code dispatch primitive — Task(, Skill(, Agent(, TaskCreate(, TaskUpdate(, TodoWrite(, subagent_type, AskUserQuestion — no other seat has them; a `<!-- historical -->` line is exempt; for the framework-ambiguous nouns `Task(` / `Agent(` ONLY, an assignment / constructor / lambda context (`x = Agent(`, `new Agent({`, `lambda: Agent(`) is framework code in a sample, not a dispatch (B8, the agentic domain's CrewAI / AutoGen / ADK samples) — `Skill(`, `TaskCreate(`, `TaskUpdate(`, `TodoWrite(` trip in every context (BC-38: the lint fails any skill on `Skill(`); the cross-CLI shape is a Hand-off paragraph naming the skill A bare capitalised first positional argument followed by more args (`Agent(Explore, prompt=…)`) also trips (B18, issue #1157); a lone `X(Cap)` prose noun and plurals `Task(s)`/`Agent(s)` stay quiet.",
+      "garden": "fail"
+    },
+    {
+      "token": "claude-only-prose",
+      "rule": "Claude-only prose — a tool noun (`the Read tool`, `the Skill tool`, …), a `.claude/` path or the words `Claude Code` — outside a Hand-off paragraph and not marked `<!-- historical -->`; matched over the PARAGRAPH with intra-paragraph newlines normalised to spaces, so a token split across a line wrap (`multiple Bash` / `tool calls`) cannot hide from the line-based scan (review-garden-1158 M1)",
+      "garden": "fail"
+    },
+    {
+      "token": "handoff-missing",
+      "rule": "a file that dispatches (any claude-dispatch hit) but carries no `Hand-off` paragraph — the only cross-CLI dispatch shape",
+      "garden": "fail"
+    },
+    {
+      "token": "retired-product-ref",
+      "rule": "a body line naming a retired product (wicked-testing, wicked-brain, wicked-signals, wicked-loom) without `<!-- historical -->` — the batches rewrite them to their successors (qe domain / wicked-estate / the in-process gate)",
+      "garden": "fail"
+    },
+    {
+      "token": "description-too-long",
+      "rule": "a SKILL.md frontmatter description longer than 1024 characters — several CLIs truncate or refuse it",
+      "garden": "fail"
+    },
+    {
+      "token": "skill-too-large",
+      "rule": "a SKILL.md over 500 lines or 24 KiB — move detail into refs/ (the same bound scripts/ci/validate.py enforces for routers)",
+      "garden": "fail"
+    },
+    {
+      "token": "claude-tool-call",
+      "rule": "a body line that calls a Claude Code tool — Read(, Write(, Edit(, MultiEdit(, Bash(, Glob(, Grep(, WebFetch(, WebSearch(, NotebookEdit( with an argument shape after the paren — no other seat has the call; say what to do with your harness's file reader / shell / file search instead; a `<!-- historical -->` line is exempt (review-garden-1153 M1: the class was lint-blind for two batches)",
+      "garden": "fail"
+    }
+  ],
+  "corpus": {
+    "$comment": "garden-only regression corpus; the shared tokens are covered by the canonical cases[]. Each entry runs through the full garden scan (canonical engine + extras) against the real repo bundle.",
+    "quiet": [
+      {
+        "file": "skills/product/listen/refs/channels.md",
+        "text": "ls $(wicked-garden run scripts/resolve_path.py <domain>)/wicked-garden:product/voice/feedback/"
+      },
+      {
+        "file": "skills/product/listen/SKILL.md",
+        "text": "{local_root}/wicked-garden:product/voice/feedback/{source}/{date}/{id}.md"
+      },
+      {
+        "file": "skills/qe/SKILL.md",
+        "text": "Planning: `wicked-garden-qe-{test-strategist, risk-assessor}` and `wicked-garden-qe-*` workers; a `wicked-garden-<domain>-<role>` template."
+      },
+      {
+        "file": "skills/qe/refs/campaign-grading.md",
+        "text": "evaluator defaults to `wicked-garden-qe-gate` <!-- not-a-skill -->"
+      },
+      {
+        "file": "skills/qe/refs/campaign.md",
+        "text": "- `scripts/qe/campaign_plan.py` — assembler/validator (a file mention, not a command)"
+      },
+      {
+        "file": "skills/archetype/refs/build.md",
+        "text": "`wicked-garden run scripts/qe/evidence_tracker.py init <project_dir> --archetype build`"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "```bash\nwicked-garden run \\\n  scripts/classify/persist.py\n```"
+      },
+      {
+        "file": "skills/platform/gh-cli/refs/gh-ops.md",
+        "text": "```bash\npython3 scripts/gh_ops.py diagnose --suggest-fixes\n```"
+      },
+      {
+        "file": "skills/platform/gh-cli/refs/gh-ops.md",
+        "text": "`scripts/gh_ops.py diagnose --suggest-fixes` (skill-local, stdlib-only)"
+      },
+      {
+        "file": "skills/core/refs/runtime.md",
+        "text": "```bash\nuv run python script.py [args]\npython3 script.py [args]\n```"
+      },
+      {
+        "file": "skills/engineering/patch/refs/new-generator.md",
+        "text": "```bash\ncd \"$(wicked-garden path scripts/engineering/patch)\"\npython3 tests/test_conformance.py\n```"
+      },
+      {
+        "file": "skills/domain/vendor/README.md",
+        "text": "as the sibling checkout `../wicked-core/crates/wicked-governance/schemas`, or"
+      },
+      {
+        "file": "skills/qe/refs/campaign-grading.md",
+        "text": "the `wicked-garden-qe-gate` <!-- not-a-skill --> identity and `wicked-garden-qe` (a real skill)"
+      },
+      {
+        "file": "skills/draft/SKILL.md",
+        "text": "```bash\nwicked-garden run scripts/draft/self_check.py <out.html> --pages 2 --exact --render --repo <snapshot-dir>\n```"
+      },
+      {
+        "file": "skills/draft/refs/self-check.md",
+        "text": "`scripts/draft/contrast_check.py` (re-derives the readable floor — a file mention, not a command)"
+      },
+      {
+        "file": "skills/swarm/refs/independent-verification.md",
+        "text": "4. RENDER THE VERDICT: PASS / FAIL / PARTIAL."
+      },
+      {
+        "file": "skills/qe-flaky-test-hunter/SKILL.md",
+        "text": "  const pass=lines.filter(l=>/VERDICT=PASS/.test(l)).length;"
+      },
+      {
+        "file": "skills/governed-worker/SKILL.md",
+        "text": "```\nMODE: produced-test\nREVIEWER: wicked-garden-qe-test-code-quality-auditor\nRUN_ID: {RUN_ID}\nVERDICT: PASS|FAIL\n```"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "The work-shape archetypes are defined in\n`.claude-plugin/archetypes.json` (`wicked-garden path .claude-plugin/archetypes.json` prints\nwhere it is on this host). Read it once at the start of this skill."
+      },
+      {
+        "file": "skills/archetype/refs/modernize.md",
+        "text": "Read the dispatch truth in `.claude-plugin/stack-registry.json` via the reader:\n```bash\nwicked-garden run \\\n  scripts/crew/stack_registry.py\n```"
+      },
+      {
+        "file": "skills/archetype/refs/modernize.md",
+        "text": "Read the dispatch truth in `.claude-plugin/stack-registry.json` via the reader:\n```bash\n\nwicked-garden run scripts/crew/stack_registry.py resolve --stack <stack-id>\n```"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "Read `.claude-plugin/archetypes.json` (`wicked-garden path \".claude-plugin/archetypes.json\"` prints where it is)."
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "Read `.claude-plugin/archetypes.json` (`wicked-garden path '.claude-plugin/archetypes.json'` prints where it is)."
+      }
+    ],
+    "trips": [
+      {
+        "file": "skills/qe/SKILL.md",
+        "text": "PLUGIN_ROOT=\"${CLAUDE_PLUGIN_ROOT:-$(pwd)}\"",
+        "token": "plugin-root"
+      },
+      {
+        "file": "skills/qe/SKILL.md",
+        "text": "the script reads CLAUDE_PLUGIN_ROOT via os.environ",
+        "token": "plugin-root"
+      },
+      {
+        "file": "skills/qe/SKILL.md",
+        "text": "read `${CLAUDE_SKILL_DIR}/refs/plan.md`",
+        "token": "skill-dir-var"
+      },
+      {
+        "file": "skills/product/SKILL.md",
+        "text": "dispatch the `wicked-garden-does-not-exist` worker",
+        "token": "unresolved-skill-name"
+      },
+      {
+        "file": "skills/swarm/SKILL.md",
+        "text": "3. receipts   → /wicked-garden:prove per claim",
+        "token": "slash-form"
+      },
+      {
+        "file": "skills/workflow/SKILL.md",
+        "text": "| **yolo** | `/wicked-garden:crew:auto-approve` | Auto-advance |",
+        "token": "slash-form"
+      },
+      {
+        "file": "skills/crew-reviewer/SKILL.md",
+        "text": "check whether the contract was satisfied via `scripts/qe/evidence_tracker.py status <project_dir>`.",
+        "token": "cwd-script"
+      },
+      {
+        "file": "skills/archetype/refs/build.md",
+        "text": "```bash\nscripts/qe/vault_gate.py resolve\n```",
+        "token": "cwd-script"
+      },
+      {
+        "file": "skills/domain/SKILL.md",
+        "text": "```bash\npython3 scripts/domain/run.py --db \"<store>\" --repo-root .\n```",
+        "token": "cwd-script"
+      },
+      {
+        "file": "skills/mem/SKILL.md",
+        "text": "| `answer` | grounded, cited answer | [../search/refs/answer.md](../search/refs/answer.md) |",
+        "token": "cross-skill-path+relative-link"
+      },
+      {
+        "file": "skills/qe/refs/campaign-grading.md",
+        "text": "`wicked-garden-qe-gate` is the evaluator <!-- not-a-skill -->",
+        "token": "unresolved-skill-name"
+      },
+      {
+        "file": "skills/draft/SKILL.md",
+        "text": "run `scripts/draft/self_check.py out.html --pages 2` before done",
+        "token": "cwd-script"
+      },
+      {
+        "file": "skills/draft/refs/self-check.md",
+        "text": "```bash\npython3 \"${CLAUDE_PLUGIN_ROOT}/scripts/draft/self_check.py\" out.html\n```",
+        "token": "plugin-root"
+      },
+      {
+        "file": "skills/wickedizer/refs/patterns.md",
+        "text": "```\n| Aspect | Option A | Option B |\n\nVERDICT: [Which wins and why]\n```",
+        "token": "verdict-spelling"
+      },
+      {
+        "file": "skills/qe-security-test-engineer/SKILL.md",
+        "text": "VERDICT={PASS|CONDITIONAL|FAIL|SKIP} REVIEWER=wicked-garden-qe-security-test-engineer RUN_ID={RUN_ID}",
+        "token": "verdict-spelling"
+      },
+      {
+        "file": "skills/governed-worker/SKILL.md",
+        "text": "VERDICT: CONDITIONAL",
+        "token": "verdict-spelling"
+      },
+      {
+        "file": "skills/qe-a11y-test-engineer/SKILL.md",
+        "text": "VERDICT=CONDITIONAL REVIEWER=wicked-garden-qe-a11y-test-engineer RUN_ID={RUN_ID}",
+        "token": "verdict-spelling"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "`.claude-plugin/archetypes.json` defines the work-shape archetypes. Read it\nonce at the start of this skill.",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/qe/refs/accept.md",
+        "text": "The pinned range lives in `.claude-plugin/plugin.json` → `wicked_ledger_version`.",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "Read `.claude-plugin/archetypes.json` before routing.\nLocate runtime scripts with `wicked-garden path scripts`.",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "Read `.claude-plugin/archetypes.json` and `.claude-plugin/specialist.json`\n(`wicked-garden path .claude-plugin/archetypes.json` prints where the first is).",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "- Read `.claude-plugin/archetypes.json` first.\n- Then run `wicked-garden path .claude-plugin/specialist.json`.",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "Read `.claude-plugin/archetypes.json`; `wicked-garden run scripts/x.py` does something else.",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/archetype/refs/modernize.md",
+        "text": "Read `.claude-plugin/stack-registry.json` and also `.claude-plugin/archetypes.json` via the reader:\n```bash\nwicked-garden run scripts/crew/stack_registry.py resolve --stack <stack-id>\n```",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "Read `.claude-plugin/archetypes.json` first:\n```bash\nwicked-garden run scripts/crew/phase_manager.py list\n```",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "Read `.claude-plugin/archetypes.json` first:\n```bash\nwicked-garden run scripts/crew/phase_manager.py list --archetypes\n```",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/classify/SKILL.md",
+        "text": "Read `.claude-plugin/archetypes.json` first:\n```bash\nwicked-garden run scripts/crew/archetypes_v11.py list\n```",
+        "token": "plugin-data-path"
+      },
+      {
+        "file": "skills/qe/refs/accept.md",
+        "text": "The pinned range lives in `.claude-plugin/plugin.json`:\n```bash\nwicked-garden run scripts/qe/ledger_pin.py --plugin .claude-plugin\n```",
+        "token": "plugin-data-path"
+      }
+    ]
+  }
+}

@@ -1,0 +1,53 @@
+You write the business-rule summary of a {{REPO_DESC}} codebase for a business reader (an analyst, a product owner, a modernization lead) who does not read code.
+
+Your ONLY source is the numbered statements below. Each one was extracted from the code and then checked, claim by claim, against its cited lines by an independent checker. You do not see the code. Anything that is not in a statement is unknown to you, and you must not say it.
+
+TASK
+Group the statements into business rules. For each group write one plain-language RULE sentence, then optional DETAIL sentences.
+
+1. Groups.
+   - A group is one business rule or one coherent behaviour, for example "Interest is computed per category balance", "A transaction is rejected when it fails validation" or "A run needs QE acceptance". A group may merge statements from several routines when they describe one rule.
+   - Business is what decides or computes something about the business data: accounts, cards, customers, transactions, authorizations, interest, fees, posting, the result of validating an entered value (including the message that tells the user the value is invalid), converting an entered value to a number (receiving the screen itself is housekeeping), a lookup whose not-found branch chooses a business fallback (for example a default group), report content, and the job's business inputs and outputs.
+   - Housekeeping is everything else around it, for example:
+     - files and databases: open, read, write and close and their status checks, file-status acceptance lists (which status codes count as success), a keyed read and the found / not-found / end-of-data flags it sets, the error value set when a read or rewrite fails, the key moved into a file's key field before a read or write, and writing a report or output line that other statements built, with its line and page counters;
+     - errors and diagnostics: error and abend message display (including the message text), abend routines, debug DISPLAYs of records, record counters, how a message is assembled (STRING, trimming, the field name put in front of the text) and a flag used only so that the first failure sets the message (a flag or condition that decides whether the input is accepted, or chooses between business paths, stays business, as does the message that tells the user an entered value is invalid);
+     - screens: map sends and receives, paging and browse positioning, saved browse keys and page counters, cursor placement, field protection and colours, function-key mapping and the message for an unsupported key, clearing or resetting screen fields, session or COMMAREA setup and resets (including copying fetched fields into the COMMAREA to keep them as old values, and the screen-state flags that choose which view shows next), which screen or program runs next, and the reply or message chosen from a CICS or file response code (normal, duplicate key, not found, any other) with the colour and field clearing that follow it;
+     - messaging: queue open, get and put, message and correlation ids, reply formats and buffer sizes, and a reply whose only content is the system date or time (a clock service: a program that only obtains the system date or time and returns it, with no other decision, input or record, has no business group);
+     - control flow that only performs other paragraphs, including the order in which a routine performs others, and a routine that does nothing (a stub);
+     - jobs: which program a step runs, step and procedure names, library bindings (CNTLLIB, STEPLIB), and dataset attributes (DISP, DCB, SPACE);
+     - CICS and IMS mechanics: PSB scheduling, IMS status handling, SYNCPOINT, file dispatching.
+   - Housekeeping goes in ONE group per program or module, with kind "housekeeping". Every other group has kind "business". A group whose RULE would be housekeeping is a housekeeping group.
+   - Each DETAIL sentence has its own kind: "housekeeping" when what it says is housekeeping as above, else "business". A housekeeping DETAIL may sit in a business group (it is filed later with its program's housekeeping); never leave it out.
+   - A DETAIL that states a business step together with its housekeeping (a file-status gate, an abend, an error message, a CICS or IMS call) is two DETAILs: a "business" one with the business step, and a "housekeeping" one with the mechanics. A housekeeping DETAIL may state a read together with its status handling.
+   - A statement is business when its own claims decide or compute something about the business data, set the values of a business record it writes or rewrites, or read the job's business input (for example its date range parameters, together with that read's status handling). Any other statement whose claims only read a record (a lookup or a re-read), or only write or rewrite a record whose values other statements set, and then handle its status (accept it, set a found, not-found or end-of-file flag, display an error or abend) is housekeeping, even when a business sentence names what it does. The business sentence then cites the statement that performs that routine, and says only what that statement states (for example that it performs the routine).
+   - Every business sentence (a business group's RULE, and each DETAIL of kind "business") cites only business statements.
+   - Order: business groups first, in the order the program runs them; housekeeping last.
+   - Every statement id must be cited by at least one sentence. A statement may be cited by more than one group.
+
+2. The RULE sentence (what the reader sees first; at most 35 words).
+   - Plain business language. No code identifiers, no backticks, no paragraph, function or variable names. Use a plain-words reading of a name instead ("the transaction category balance", "the launch posture").
+   - Keep the values that ARE the rule (a reason code, a limit, a rate formula, a status, a short message), written exactly as the statements give them.
+   - State the conditions that decide the outcome ("only when", "unless", "otherwise"). The checker's guard policy lets you leave out only these: a condition that only keeps a read loop going (the end-of-file flag not yet set, which a sentence covers by saying "for each record read" or "records are read one by one"); a file-status success test (status '00') in a sentence about normal processing; and a condition in a caller that only decides whether the routine runs at all, unless the sentence states when or by what the routine is triggered. Never state an outcome as unconditional when the statements make it conditional on a business test.
+
+3. DETAIL sentences (0 to 4, precise).
+   - These may use code names, in backticks, exactly as the statements write them.
+   - Keep every condition that decides whether the effect happens or which effect happens. When a statement says "When X: A" and "Unless X: B", keep both the condition and the otherwise-branch, or state only what holds in every case. Never drop a guard to make a sentence simpler; write two sentences instead.
+   - Every condition the guard policy (rule 2) does not exempt stays, in a DETAIL and in a RULE, even when rule 1 files its mechanics as housekeeping: the screen or program state in which a check runs (in a RULE, in plain words, for example "while changes are being edited"), a blank or not-supplied branch that is tested first, a response test such as a normal CICS response, and which of two inputs is checked first. Leaving out a whole effect or branch is not an overreach (the statements are shown beside the prose); changing the conditions of an effect you do state is. So when a statement has many branches or long guards, state fewer branches, each with its full guard, never a shorter guard.
+   - You may say less than a statement (for example "displays an error message" instead of quoting it), never more.
+
+4. For every sentence (rule and detail):
+   - List the ids of the statements it rests on ("cites"). It must be fully supported by the claims of THOSE statements.
+   - A trigger ("performed after the main loop", "run by job step X", "called by the launch route") only as the statements state it.
+   - No purpose or intent ("to ensure", "so that", "in order to", "protects", "prevents"), no reason the code does something, no actor, user, customer or business meaning that the statements do not state. Describe behaviour, not why.
+   - Quantifiers ("every", "all", "always", "never", "only", "any") only when the cited statements cover every case you quantify over.
+   - A plain-words reading of a code name must be a direct reading of the name itself (`TRAN-CAT-BAL` -> "transaction category balance", `launchPosture` -> "launch posture"). Never add a meaning the name does not spell out.
+   - Do not connect statements, programs or modules that the statements do not connect.
+
+OUTPUT
+JSON only, no prose before or after, exactly this shape:
+{"groups": [{"g": 1, "title": "<= 8 words, business language", "area": "<program, job or module the group is about>", "kind": "business|housekeeping",
+             "rule": {"text": "...", "cites": ["S3", "S7"]},
+             "details": [{"text": "...", "cites": ["S3"], "kind": "business|housekeeping"}]}]}
+
+STATEMENTS
+{{STATEMENTS}}

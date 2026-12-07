@@ -1,0 +1,174 @@
+{
+  "name": "wicked-garden",
+  "version": "12.74.0",
+  "description": "Your coding agent's harness already plans and swarms; Wicked Garden is the curated toolkit for what it can't do alone. Proof, not claims \u2014 gates re-derive 'done' through the internal loom engine (fail-closed, independently attested via wicked-vault), so a self-asserted pass can't lie its way green. Relationships grep can't see \u2014 the wicked-estate code graph + injected bus/dispatch/capability/archetype edges power blast-radius & lineage. Plus deterministic multi-file refactor (wicked-patch), cross-session memory + knowledge (the mem domain over wicked-estate), multi-model second opinions (fallback seats labelled) (jam:council), portable expertise as on-demand skill-refs, and evidence-gated testing (the in-catalog qe domain). It reads the shape of your work to apply the right rigor \u2014 steering, not a pipeline \u2014 then gets out of the way. The compiler stamps a self-contained evidence gate into any repo that runs with no wicked-garden installed. Don't fight the harness; fill its gaps. The evidence gate requires wicked-vault, a self-contained infra peer wicked-garden installs directly; wicked-bus is an opt-in layer \u2014 install what you'll use, the toolkit works without the rest.",
+  "wicked_vault_version": ">=0.8.0",
+  "wicked_ledger_version": "^0.6.0",
+  "wicked_bus_version": "^2.0.0",
+  "author": {
+    "name": "Mike Parcewski",
+    "email": "mike.parcewski@gmail.com"
+  },
+  "repository": "https://github.com/mikeparcewski/wicked-garden",
+  "license": "MIT",
+  "keywords": [
+    "coding-agent",
+    "harness",
+    "evidence-gate",
+    "code-graph",
+    "code-intelligence",
+    "refactoring",
+    "testing",
+    "memory",
+    "multi-model",
+    "agentic"
+  ],
+  "_future_userConfig": {
+    "_comment": "Issue #335, #346: userConfig is not yet supported in plugin.json schema. When Claude Code adds userConfig support, move these fields out of _future_userConfig and into a top-level userConfig block. This would replace the manual setup flow (the wicked-garden-core skill's setup action).",
+    "storage_mode": {
+      "type": "string",
+      "default": "local",
+      "enum": [
+        "local",
+        "sqlite"
+      ],
+      "description": "Where to persist plugin state: local JSON files or SQLite with FTS5"
+    },
+    "onboarding_preference": {
+      "type": "string",
+      "default": "auto",
+      "enum": [
+        "auto",
+        "manual",
+        "skip"
+      ],
+      "description": "How to handle first-run onboarding: auto-detect and configure, prompt user, or skip"
+    },
+    "log_level": {
+      "type": "string",
+      "default": "info",
+      "enum": [
+        "debug",
+        "info",
+        "warn",
+        "error"
+      ],
+      "description": "Verbosity level for operational logs"
+    },
+    "jira_api_token": {
+      "_comment": "Issue #346: When userConfig supports sensitive:true, this field should use it to store the token in the OS keychain rather than plaintext.",
+      "type": "string",
+      "sensitive": true,
+      "description": "Jira API token for issue sync (stored in OS keychain when sensitive flag is supported)"
+    },
+    "linear_api_token": {
+      "type": "string",
+      "sensitive": true,
+      "description": "Linear API token for issue sync (stored in OS keychain when sensitive flag is supported)"
+    },
+    "slack_webhook_url": {
+      "type": "string",
+      "sensitive": true,
+      "description": "Slack webhook URL for notifications (stored in OS keychain when sensitive flag is supported)"
+    }
+  },
+  "_future_channels": {
+    "_comment": "Issue #348: channels field is not yet supported in plugin.json schema. When Claude Code adds channel support, move these declarations to a top-level channels block. Channels formalize external service connections with discovery and auth.",
+    "jira": {
+      "type": "rest-api",
+      "description": "Jira issue tracker for bi-directional sync with native Claude Code tasks",
+      "auth": "oauth2",
+      "capabilities": [
+        "read-issues",
+        "write-issues",
+        "webhooks"
+      ]
+    },
+    "linear": {
+      "type": "rest-api",
+      "description": "Linear issue tracker for bi-directional sync with native Claude Code tasks",
+      "auth": "api-key",
+      "capabilities": [
+        "read-issues",
+        "write-issues",
+        "webhooks"
+      ]
+    },
+    "slack": {
+      "type": "webhook",
+      "description": "Slack notifications for crew phase completions and gate failures",
+      "auth": "webhook-url",
+      "capabilities": [
+        "send-messages"
+      ]
+    },
+    "github": {
+      "type": "rest-api",
+      "description": "GitHub for issue triage, PR creation, and CI status",
+      "auth": "token",
+      "capabilities": [
+        "read-issues",
+        "write-issues",
+        "read-prs",
+        "write-prs",
+        "read-checks"
+      ]
+    }
+  },
+  "_future_lspServers": {
+    "_comment": "Issue #347: lspServers field enables Language Server Protocol integration for richer code intelligence (go-to-definition, find-references, hover, diagnostics). When Claude Code adds lspServers support to plugins, investigate integrating with the search/CIQ domain for enhanced symbol resolution. Candidate servers: TypeScript (typescript-language-server), Python (pyright), Rust (rust-analyzer)."
+  },
+  "_future_outputStyles": {
+    "_comment": "Issue #338: outputStyles field is not yet supported as a configuration block in plugin.json. When Claude Code adds outputStyles support, move these declarations to a top-level outputStyles block or the ./styles/ directory. These define domain-specific formatting for different work modes.",
+    "crew-phase": {
+      "description": "Structured output for crew workflow phases with phase headers, gate results, and evidence summaries",
+      "format": "markdown",
+      "sections": [
+        "phase-header",
+        "deliverables",
+        "gate-result",
+        "evidence-summary"
+      ]
+    },
+    "engineering-review": {
+      "description": "Code review output with severity-tagged findings, file annotations, and action items",
+      "format": "markdown",
+      "sections": [
+        "summary",
+        "findings-by-severity",
+        "file-annotations",
+        "action-items"
+      ]
+    },
+    "delivery-report": {
+      "description": "Delivery metrics report with velocity charts, risk indicators, and forecast",
+      "format": "markdown",
+      "sections": [
+        "velocity",
+        "risks",
+        "forecast",
+        "recommendations"
+      ]
+    },
+    "qe-results": {
+      "description": "Test execution results with pass/fail counts, coverage, and failure analysis",
+      "format": "markdown",
+      "sections": [
+        "summary",
+        "results-table",
+        "failure-analysis",
+        "coverage"
+      ]
+    },
+    "brainstorm-synthesis": {
+      "description": "Jam session output with perspectives, convergence points, and actionable next steps",
+      "format": "markdown",
+      "sections": [
+        "perspectives",
+        "convergence",
+        "divergence",
+        "next-steps"
+      ]
+    }
+  }
+}
